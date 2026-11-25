@@ -263,10 +263,30 @@
     };
   };
 
+  // The API can return HTTP 202 after creating the List item but before
+  // all BBS documents have been uploaded. Lock that submission against retries.
+  let incompleteSubmissionLocked = false;
+
+  const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[character]);
+
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+
+    // A partial submission has an existing SharePoint List item; do not let
+    // a second click create another record in this page session.
+    if (incompleteSubmissionLocked) return;
+
     confirmation.hidden = true;
     confirmation.classList.remove('alert-danger');
+    confirmation.style.backgroundColor = '';
+    confirmation.style.borderLeftColor = '';
+    confirmation.style.color = '';
     formError.hidden = true;
     form.classList.add('was-validated');
 
@@ -283,22 +303,63 @@
       const payload = collectPayload();
       payload.pdfBase64 = await createWebFormPdfBase64();
       const result = await window.Argo.API.submit(payload);
-      confirmation.innerHTML = `<strong><i class="bi bi-check-circle-fill me-2"></i>Observation submitted successfully.</strong><div class="mt-2">Submission ID: <code>${result.submissionId || 'Created'}</code>${result.sharePointItemId ? `<br>SharePoint item: <code>${result.sharePointItemId}</code>` : ''}</div>`;
+
+      if (!result || typeof result !== 'object') {
+        throw new Error('No submission confirmation was received. Contact IT before trying again.');
+      }
+
+      const submissionId = escapeHtml(result.submissionId || 'Unavailable');
+      const sharePointItemId = result.sharePointItemId
+        ? `<br>SharePoint item: <code>${escapeHtml(result.sharePointItemId)}</code>`
+        : '';
+      const submissionDetails = `<div class="mt-2">Submission ID: <code>${submissionId}</code>${sharePointItemId}</div>`;
+
+      // Check the BODY, not only HTTP status. Shared api.js returns HTTP 202
+      // normally because response.ok is true, even for incomplete documents.
+      const incomplete = result.artifactStatus === 'Incomplete' || result.requiresITFollowup === true;
+      const notificationFailed = result.notificationStatus === 'Failed';
+      const unverified = !incomplete && result.artifactStatus !== 'Stored';
+
+      if (incomplete || unverified) {
+        incompleteSubmissionLocked = true;
+        confirmation.style.backgroundColor = '#fff8e1';
+        confirmation.style.borderLeftColor = '#b45309';
+        confirmation.style.color = '#713f12';
+        confirmation.innerHTML = incomplete
+          ? `<strong><i class="bi bi-exclamation-triangle-fill me-2"></i>Observation recorded, but document storage is incomplete.</strong>${submissionDetails}<div class="mt-2">Your SharePoint List record already exists. Do not resubmit this observation. Contact ARGO IT with the Submission ID so the missing documents can be investigated.</div>`
+          : `<strong><i class="bi bi-exclamation-triangle-fill me-2"></i>Observation received, but document storage could not be verified.</strong>${submissionDetails}<div class="mt-2">The API did not confirm that PDF, CSV and JSON were stored. Do not resubmit this observation. Contact ARGO IT with the Submission ID.</div>`;
+        // Do not reset the form. Preserve its values for support and lock
+        // further submissions until the user reloads the page.
+      } else if (notificationFailed) {
+        confirmation.style.backgroundColor = '#fff8e1';
+        confirmation.style.borderLeftColor = '#b45309';
+        confirmation.style.color = '#713f12';
+        confirmation.innerHTML = `<strong><i class="bi bi-exclamation-triangle-fill me-2"></i>Observation and documents saved, but the notification email failed.</strong>${submissionDetails}<div class="mt-2">Do not resubmit this observation. Contact ARGO IT with the Submission ID.</div>`;
+        form.reset();
+        dateInput.value = new Date().toISOString().slice(0, 10);
+      } else {
+        confirmation.innerHTML = `<strong><i class="bi bi-check-circle-fill me-2"></i>Observation submitted successfully.</strong>${submissionDetails}`;
+        form.reset();
+        dateInput.value = new Date().toISOString().slice(0, 10);
+      }
+
       confirmation.hidden = false;
-      form.reset();
-      dateInput.value = new Date().toISOString().slice(0, 10);
       confirmation.scrollIntoView({ behavior: 'smooth', block: 'center' });
     } catch (error) {
       confirmation.classList.add('alert-danger');
-      confirmation.innerHTML = `<strong><i class="bi bi-exclamation-triangle-fill me-2"></i>Submission failed.</strong><div class="mt-2">${error.message}</div>`;
+      confirmation.style.backgroundColor = '#fef2f2';
+      confirmation.style.borderLeftColor = '#b91c1c';
+      confirmation.style.color = '#7f1d1d';
+      confirmation.innerHTML = `<strong><i class="bi bi-exclamation-triangle-fill me-2"></i>Submission failed.</strong><div class="mt-2">${escapeHtml(error?.message || 'The request could not be completed.')}</div>`;
       confirmation.hidden = false;
       confirmation.scrollIntoView({ behavior: 'smooth', block: 'center' });
     } finally {
-      submitButton.disabled = false;
-      submitButton.innerHTML = '<i class="bi bi-send me-1"></i>Submit observation';
+      submitButton.disabled = incompleteSubmissionLocked;
+      submitButton.innerHTML = incompleteSubmissionLocked
+        ? '<i class="bi bi-lock-fill me-1"></i>Recorded — do not resubmit; contact IT'
+        : '<i class="bi bi-send me-1"></i>Submit observation';
     }
   });
-
   form.addEventListener('reset', () => {
     setTimeout(() => {
       form.classList.remove('was-validated');
